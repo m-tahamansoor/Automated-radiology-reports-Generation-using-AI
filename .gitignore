@@ -1,0 +1,14 @@
+# dataset
+dataset/images/
+dataset/indiana_projections.csv
+dataset/indiana_reports.csv
+
+# embeddings
+embeddings/glove.6B.300d.txt
+embeddings/report_embeddings.csv
+
+# iu_xray
+iu_xray/processed_images/
+
+# scripts
+frame work of project.jpg
