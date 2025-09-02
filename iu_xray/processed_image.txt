@@ -1,1 +1,1 @@
-preprocessed image dataset is not uploaded due to heavy data
+Dataset is not uploaded due to its large file size.
