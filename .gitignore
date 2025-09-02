@@ -7,8 +7,21 @@ dataset/indiana_reports.csv
 embeddings/glove.6B.300d.txt
 embeddings/report_embeddings.csv
 
+# features
+image_features.csv
+report_features.csv
+
 # iu_xray
 iu_xray/processed_images/
+processed_image.txt
+vocab.json
+
+# reference repo 
+R2GenCMN/
+
+# results
+results/trained_model_with_val.pth
 
 # scripts
 frame work of project.jpg
+main.py
