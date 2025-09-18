@@ -1,51 +1,55 @@
 import os
+import re
+import json
+import string
 import pandas as pd
-from PIL import Image
 from tqdm import tqdm
+from collections import Counter
 
-import torch
-import torchvision.transforms as transforms
+import nltk
+nltk.download("stopwords")
+from nltk.corpus import stopwords
 
-# -----------------------------
-# CONFIG
-# -----------------------------
-IMG_DIR = "images/"                        # raw IU images
-CSV_FILE = "indiana_projections.csv"       # contains uid, filename, projection
-OUTPUT_DIR = "iu_xray/processed_images/"   # save preprocessed tensors
+STOPWORDS = set(stopwords.words("english"))
 
-IMG_SIZE = (150, 150)
+def clean_text(text):
+    if pd.isna(text):
+        return []
+    text = text.lower()
+    text = re.sub(r"[^a-z\s]", " ", text)  # keep only letters
+    tokens = text.split()
+    tokens = [t for t in tokens if t not in STOPWORDS]
+    return tokens
 
-transform = transforms.Compose([
-    transforms.Resize(IMG_SIZE),
-    transforms.ToTensor(),
-    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+def preprocess_reports(csv_path, save_path="processed_reports.json"):
+    reports_df = pd.read_csv(csv_path)
+    reports_text = {}
+    all_tokens = []
 
-# -----------------------------
-# IMAGE PROCESSING
-# -----------------------------
-def process_image(img_path, save_path):
-    try:
-        img = Image.open(img_path).convert("RGB")
-        img = transform(img)
-        torch.save(img, save_path)   # save tensor
-    except Exception as e:
-        print(f"[ERROR] Skipping {img_path}: {e}")
+    for _, row in tqdm(reports_df.iterrows(), total=len(reports_df)):
+        uid = str(row["uid"])
 
+        # ✅ Combine findings + impression
+        findings = str(row.get("findings", "") or "")
+        impression = str(row.get("impression", "") or "")
+        text = f"{findings} {impression}".strip()
 
-def preprocess_images():
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+        tokens = clean_text(text)
+        if tokens:
+            reports_text[uid] = tokens
+            all_tokens.extend(tokens)
 
-    df = pd.read_csv(CSV_FILE)  # uid, filename, projection
-    for _, row in tqdm(df.iterrows(), total=len(df)):
-        img_file = row["filename"]
-        img_path = os.path.join(IMG_DIR, img_file)
-        save_path = os.path.join(OUTPUT_DIR, img_file.replace(".png", ".pt"))
+    # Build vocab
+    word_counts = Counter(all_tokens)
+    vocab = {w: i+1 for i, (w, _) in enumerate(word_counts.items())}  # +1 for padding
+    vocab["<PAD>"] = 0
+    vocab["<UNK>"] = len(vocab)
 
-        if os.path.exists(img_path):
-            process_image(img_path, save_path)
+    with open(save_path, "w") as f:
+        json.dump({"reports": reports_text, "vocab": vocab}, f, indent=2)
 
-    print(f"✅ Done! Processed images saved at {OUTPUT_DIR}")
-
+    print(f"✅ Saved {len(reports_text)} reports to {save_path}")
+    print(f"📊 Vocab size: {len(vocab)}")
 
 if __name__ == "__main__":
-    preprocess_images()
+    preprocess_reports("dataset/indiana_reports.csv")

@@ -1,97 +1,116 @@
-# eval_model.py
+# eval_model_final_upgraded.py
+import os
 import torch
 import json
+import pandas as pd
+import nltk
 from nltk.translate.bleu_score import sentence_bleu, SmoothingFunction
+from model_training import Image2Report
 
-# -------------------------------
-# Config
-# -------------------------------
-MODEL_PATH = "trained_model.pth"
-REPORTS_PATH = r"C:\Users\OMEN\Documents\Chest X_ray Indiana University\iu_xray\preprocessed_reports.json"
+nltk.download("punkt")
+
+# ---------------- Config ----------------
+MODEL_PATH = "image2report.pth"
+REPORTS_PATH = "processed_reports.json"
+VOCAB_PATH = "iu_xray/vocab.json"
+PROJECTIONS_PATH = "dataset/indiana_projections.csv"
+IMAGE_FOLDER = "iu_xray/processed_images"
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# -------------------------------
-# Step 1: Load Data
-# -------------------------------
-print("Loading data...")
-image_data = torch.load("image_features.pt")   # dict with 'uids' and 'features'
-report_features = torch.load("report_features.pt")  # tensor [N, rep_dim]
-
+# ---------------- Load Resources ----------------
 with open(REPORTS_PATH, "r") as f:
-    reports_text = json.load(f)  # dict: {report_id: "text ..."}
-report_ids = list(reports_text.keys())
-report_texts = list(reports_text.values())
+    reports_json = json.load(f)
 
-image_uids = image_data["uids"]
-image_features = image_data["features"]
+reports_text = reports_json["reports"]
 
-# -------------------------------
-# Step 2: Align Images & Reports
-# -------------------------------
-report_to_images = {}
-for idx, uid in enumerate(image_uids):
-    report_id = uid.split("_")[0]
-    report_to_images.setdefault(report_id, []).append(idx)
+# Convert JSON keys to integers to match CSV int64
+reports_text = {int(k): v for k, v in reports_text.items()}
 
-aligned_image_features, aligned_report_features, aligned_texts = [], [], []
+with open(VOCAB_PATH, "r") as f:
+    word2idx = json.load(f)
+idx2word = {v: k for k, v in word2idx.items()}
 
-min_reports = min(len(report_to_images), report_features.shape[0])
-for i, (report_id, img_ids) in enumerate(report_to_images.items()):
-    if i >= min_reports: break
-    imgs = image_features[img_ids]
-    avg_img = imgs.mean(dim=0)
-    aligned_image_features.append(avg_img)
-    aligned_report_features.append(report_features[i])
-    aligned_texts.append(reports_text[report_id])
+projections = pd.read_csv(PROJECTIONS_PATH)
 
-aligned_image_features = torch.stack(aligned_image_features).to(DEVICE)
-aligned_report_features = torch.stack(aligned_report_features).to(DEVICE)
+# ---------------- Load Model ----------------
+vocab_size = len(word2idx)
+embed_size = 256
+hidden_size = 512
 
-# -------------------------------
-# Step 3: Define Model (same as training)
-# -------------------------------
-class ImageToReport(torch.nn.Module):
-    def __init__(self, img_dim, rep_dim, hidden_dim=512):
-        super(ImageToReport, self).__init__()
-        self.fc = torch.nn.Sequential(
-            torch.nn.Linear(img_dim, hidden_dim),
-            torch.nn.ReLU(),
-            torch.nn.Linear(hidden_dim, rep_dim)
-        )
-    def forward(self, x):
-        return self.fc(x)
-
-img_dim = aligned_image_features.shape[1]
-rep_dim = aligned_report_features.shape[1]
-
-model = ImageToReport(img_dim, rep_dim).to(DEVICE)
-print("Loading trained model...")
+model = Image2Report(embed_size, hidden_size, vocab_size).to(DEVICE)
 model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
 model.eval()
 
-# -------------------------------
-# Step 4: Evaluate with BLEU
-# -------------------------------
+# ---------------- Helper: Generate Report ----------------
+def generate_report(model, images, max_len=50):
+    model.eval()
+    with torch.no_grad():
+        if images.ndim == 3:  # [C,H,W]
+            images = images.unsqueeze(0).unsqueeze(0)
+        elif images.ndim == 4:  # [V,C,H,W]
+            images = images.unsqueeze(0)
+
+        features = model.encoder(images.to(DEVICE))
+        sampled_ids = []
+        inputs = torch.tensor([word2idx["<START>"]]).unsqueeze(0).to(DEVICE)
+        states = None
+
+        for _ in range(max_len):
+            embeddings = model.decoder.embed(inputs)
+            embeddings = torch.cat((features.unsqueeze(1), embeddings), 1)
+            hiddens, states = model.decoder.lstm(embeddings, states)
+            outputs = model.decoder.fc(hiddens[:, -1, :])
+            predicted = outputs.argmax(1)
+            sampled_ids.append(predicted.item())
+            inputs = predicted.unsqueeze(0)
+            if predicted.item() == word2idx["<END>"]:
+                break
+
+        words = [
+            idx2word[i] for i in sampled_ids
+            if i not in [word2idx["<START>"], word2idx["<END>"], word2idx["<PAD>"]]
+        ]
+    return words
+
+# ---------------- Evaluation ----------------
 smooth_fn = SmoothingFunction().method1
 bleu_scores = {"BLEU-1": [], "BLEU-2": [], "BLEU-3": [], "BLEU-4": []}
 
-with torch.no_grad():
-    preds = model(aligned_image_features)
-    for i, pred in enumerate(preds):
-        sims = torch.cosine_similarity(pred.unsqueeze(0), aligned_report_features)
-        best_idx = torch.argmax(sims).item()
+uids = list(reports_text.keys())[:50]  # limit for quick evaluation
 
-        predicted_text = aligned_texts[best_idx]
-        reference_text = [aligned_texts[i]]
+for uid in uids:
+    rows = projections[projections["uid"] == uid]
+    pt_files = []
+    for _, r in rows.iterrows():
+        pt_path = os.path.join(IMAGE_FOLDER, r["filename"].replace(".png", ".pt"))
+        if os.path.exists(pt_path):
+            pt_files.append(torch.load(pt_path))
 
-        bleu_scores["BLEU-1"].append(sentence_bleu(reference_text, predicted_text, weights=(1,0,0,0), smoothing_function=smooth_fn))
-        bleu_scores["BLEU-2"].append(sentence_bleu(reference_text, predicted_text, weights=(0.5,0.5,0,0), smoothing_function=smooth_fn))
-        bleu_scores["BLEU-3"].append(sentence_bleu(reference_text, predicted_text, weights=(0.33,0.33,0.33,0), smoothing_function=smooth_fn))
-        bleu_scores["BLEU-4"].append(sentence_bleu(reference_text, predicted_text, weights=(0.25,0.25,0.25,0.25), smoothing_function=smooth_fn))
+    if not pt_files:
+        continue
 
-# -------------------------------
-# Step 5: Print Results
-# -------------------------------
-print("\nEvaluation Results:")
+    # Stack views into [V,C,H,W]
+    images = []
+    for img_tensor in pt_files:
+        if img_tensor.ndim == 2:
+            img_tensor = img_tensor.unsqueeze(0).repeat(3, 1, 1)
+        elif img_tensor.shape[0] == 1:
+            img_tensor = img_tensor.repeat(3, 1, 1)
+        elif img_tensor.shape[0] > 3:
+            img_tensor = img_tensor[:3, :, :]
+        images.append(img_tensor)
+    images = torch.stack(images)
+
+    predicted_tokens = generate_report(model, images)
+    reference_tokens = reports_text[uid]
+
+    bleu_scores["BLEU-1"].append(sentence_bleu([reference_tokens], predicted_tokens, weights=(1,0,0,0), smoothing_function=smooth_fn))
+    bleu_scores["BLEU-2"].append(sentence_bleu([reference_tokens], predicted_tokens, weights=(0.5,0.5,0,0), smoothing_function=smooth_fn))
+    bleu_scores["BLEU-3"].append(sentence_bleu([reference_tokens], predicted_tokens, weights=(0.33,0.33,0.33,0), smoothing_function=smooth_fn))
+    bleu_scores["BLEU-4"].append(sentence_bleu([reference_tokens], predicted_tokens, weights=(0.25,0.25,0.25,0.25), smoothing_function=smooth_fn))
+
+# ---------------- Final Results ----------------
+print("\n📊 Average BLEU Scores (first 50 samples):")
 for k, v in bleu_scores.items():
-    print(f"{k}: {sum(v)/len(v):.4f}")
+    if v:
+        print(f"{k}: {sum(v)/len(v):.4f}")
